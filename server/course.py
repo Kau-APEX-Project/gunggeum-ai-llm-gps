@@ -1,13 +1,16 @@
 """LLM 코스: 관람객 요청 문장 → {answer, language, course} (deploy/API.md 의 POST /api/course)
 
-1. 경로 (LLM 1번): 재료 = course-input.json (후보 = 권역 대표 전각 + 지도 자연 지점, 후보 사이 걷기 분)
-   + 권역 해설(DB 전각 문서, group 으로 묶음). LLM 은 후보 id(enum) 중 들를 곳·순서·체류·넣은 이유(why)만 정함.
-2. 설명 (LLM 1번): 고른 곳의 DB 문서(b-<serial>-*)를 고정으로 넣고 챗봇 답변 규칙(ask.SYSTEM)으로 "코스를 왜 이렇게 짰는지 + 곳마다 볼 것"
-   → 카드 링크(ask.answer_in → cards.link, LLM 없음). why 는 2단계 재료로만 쓰고 응답엔 안 나감.
-출발·도착 = here(폰이 보낸 가장 가까운 곳)의 권역 후보, 없으면 광화문. 경로 뒤 행렬 합이 제한 시간 × SLACK 을 넘으면 코드가 끝에서부터 빼고(fit),
-남은 곳만 설명함 → 폰 fitCourse 가 실제 길로 다시 계산해도 빼는 곳이 없게 (소개글과 지도가 같게).
+1. 고르기 (LLM 1번, 추론 없음): 재료 = course-input.json (후보 = 권역 대표 전각 + 지도 자연 지점, 후보 사이 걷기 분)
+   + 권역 해설(DB 전각 문서, group 으로 묶음). LLM 은 요청 시간(minutes)과 요청에 맞는 후보 id(enum)만 고름.
+2. 넣기·순서·체류 (코드, build): 고른 순서대로 시간 안에 끼워 보고 → 걷기 합이 가장 짧은 순서 → 남는 시간을 체류에 나눔.
+   예전에는 LLM 이 추론(effort medium)으로 산수까지 해서 10초 걸렸음 → 2.3초 (리포트_1124, 요청 적합 판정도 이김)
+3. 설명 (LLM 1번): 고른 곳의 DB 문서(b-<serial>-*)를 고정으로 넣고 챗봇 답변 규칙(ask.SYSTEM)으로 "코스를 왜 이렇게 짰는지 + 곳마다 볼 것"
+   → 카드 링크(ask.answer_in → cards.link, LLM 없음).
+출발·도착 = here(폰이 보낸 가장 가까운 곳)의 권역 후보, 없으면 광화문. build 결과는 행렬 합이 제한 시간 × SLACK 이하라 fit 이 빼는 곳이 없음
+(fit 은 안전장치로 남김) → 폰 fitCourse 가 실제 길로 다시 계산해도 빼는 곳이 없게 (소개글과 지도가 같게).
 실행: 루트에서 .venv/Scripts/python deploy/server/course.py → localhost:8001 (OPENAI_API_KEY·DATABASE_URL 필요). 화면은 루트 sim.bat
 """
+import itertools
 import json
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,19 +30,20 @@ EMPTY = {'English': 'There is nowhere you can visit and return from within this 
          'ภาษาไทย': 'ภายในเวลานี้ไม่มีจุดที่ไปชมแล้วกลับมาได้ทันจากตำแหน่งปัจจุบัน กรุณาเพิ่มเวลาแล้วขอใหม่อีกครั้ง'}
 EMPTY_KO = '이 시간 안에는 지금 위치에서 다녀올 수 있는 곳이 없습니다. 시간을 늘려 다시 요청해 주세요.'
 
-SYSTEM = """너는 경복궁 해설사다. 관람객 요청에 맞는 테마 코스의 경로를 정한다. 설명 글은 따로 쓰므로 여기서는 쓰지 않는다.
+PICK = """너는 경복궁 해설사다. 관람객 요청에 맞는 코스에 넣을 곳을 고른다. 걷기 시간 계산·순서·체류 시간은 코드가 정하므로 하지 않는다.
 
 규칙
-1. 관람객 요청에서 시간(minutes)과 원하는 것(테마·관심사·동행 등)을 읽는다. 시간이 없으면 60분으로 한다.
-   minutes 는 요청에 적힌 시간 그대로 쓴다 (3번의 90% 로 줄인 값을 쓰지 않는다. 예: "120분" → 120).
-   요청이 자연·역사가 아니어도(예: 왕비, 사진 찍기 좋은 곳, 조용한 곳) <documents> 에 근거해 맞는 곳을 고른다.
-2. 후보(candidates)의 id 만 쓴다. 출발과 도착은 요청 앞에 적힌 '출발' 곳이다 (관람객이 지금 있는 곳). 출발 곳을 보고 싶으면 stops 첫 번째에 넣는다.
-3. 시간: walkMin[출발][첫 곳] + … + walkMin[마지막 곳][출발] 걷기 합 + 모든 stayMin 합이 제한 시간의 90% 이하여야 한다 (실제 길은 walkMin 보다 조금 김). 계산해서 지킨다.
-4. stayMin: 권역은 소속 건물(members)이 많을수록 길게(대략 3~15분), 자연 지점(kind water·wood·stream·spring)은 1~5분.
-5. 같은 곳을 두 번 넣지 않는다. 걷기 분을 보고 되돌아가는 동선을 피한다.
-6. why = 이 요청에 이곳을 이 순서로 넣은 이유 한 문장. <documents> 에 적힌 사실만 근거로 쓴다.
-   자연 지점은 문서가 없으니 이름과 가까운 권역(natureNear) 문서에 나온 내용만 쓴다.
-"""
+1. 관람객 요청에서 시간(minutes)을 읽는다. 시간이 없으면 60분으로 한다. 요청에 적힌 시간 그대로 쓴다 (예: "120분" → 120).
+2. 후보(candidates) 중 요청(테마·관심사·동행 등)에 맞는 곳을 더 맞는 것부터 순서대로 picks 에 넣는다. 최대 8곳.
+   요청이 자연·역사가 아니어도(예: 왕비, 사진 찍기 좋은 곳, 조용한 곳) <documents> 에 근거해 고른다.
+   테마 없이 코스만 원하면 경복궁에서 꼭 볼 곳부터 고른다.
+3. 출발 곳(관람객이 지금 있는 곳)도 요청에 맞으면 picks 에 넣는다. 같은 곳을 두 번 넣지 않는다.
+4. 시간이 짧아도 고르기만 한다. 시간 안에 들어갈지는 코드가 앞에서부터 넣어 보고 정한다.
+5. 조용한 곳·산책·아이와 함께·사진·짧은 시간 요청이면 연못·숲·개울·샘(kind water·wood·stream·spring)도 고른다. 자연 지점은 문서가 없으니 natureNear 로 가까운 권역 문서를 보고 판단한다."""
+# 체류(분): 최소로 넣어 보고 남는 시간이 있으면 상한까지. 권역 상한은 소속 건물 수로 (향원정처럼 소속 건물이 없는 권역에 15분이 들어가지 않게)
+STAY_MIN = {'gate': 2, 'hall': 4}  # 자연 지점은 1
+GATE_MAX, NATURE_MAX = 5, 4
+MAX_PICKS = 8  # 순서는 전부 순열로 따짐 (8! = 40320)
 
 # 지시문이 한국어라 언어를 끝에 다시 적음 (없으면 태국어 요청도 한국어로 소개함: 리포트_1117 30건 중 6건)
 DESCRIBE = """관람객 요청: {request}
@@ -78,10 +82,8 @@ def documents(col, cands):
 
 
 def schema(ids):
-    stop = {'type': 'object', 'additionalProperties': False, 'required': ['id', 'stayMin', 'why'],
-            'properties': {'id': {'type': 'string', 'enum': ids}, 'stayMin': {'type': 'integer'}, 'why': {'type': 'string'}}}
-    return {'type': 'object', 'additionalProperties': False, 'required': ['minutes', 'stops'],
-            'properties': {'minutes': {'type': 'integer'}, 'stops': {'type': 'array', 'items': stop}}}
+    return {'type': 'object', 'additionalProperties': False, 'required': ['minutes', 'picks'],
+            'properties': {'minutes': {'type': 'integer'}, 'picks': {'type': 'array', 'items': {'type': 'string', 'enum': ids}}}}
 
 
 def total(m, stops, start=None):
@@ -92,12 +94,45 @@ def total(m, stops, start=None):
 
 
 def fit(m, stops, minutes, start=None):
-    """LLM 이 짠 순서대로 두고, 행렬 합이 minutes × SLACK 을 넘으면 끝에서부터 뺌 → (남은 곳, 뺀 곳).
-    폰이 다시 계산할 때 빼는 곳이 없게 해서 소개글과 지도를 맞춤"""
+    """짠 순서대로 두고, 행렬 합이 minutes × SLACK 을 넘으면 끝에서부터 뺌 → (남은 곳, 뺀 곳).
+    폰이 다시 계산할 때 빼는 곳이 없게 해서 소개글과 지도를 맞춤. build 결과는 넘지 않아서 안전장치"""
     kept, dropped = list(stops), []
     while kept and total(m, kept, start) > minutes * SLACK:
         dropped.insert(0, kept.pop())
     return kept, dropped
+
+
+def stay_max(c):
+    return {'gate': GATE_MAX, 'hall': min(15, 6 + len(c.get('members') or []))}.get(c['kind'], NATURE_MAX)
+
+
+def build(m, picks, minutes, start):
+    """LLM 이 고른 곳(picks, 맞는 것부터) → 코스 stops [{id, stayMin, why}]. 결과는 항상 total ≤ minutes × SLACK, 중복·0분 없음.
+    1. 넣기: picks 순서대로 최소 체류로 가장 짧아지는 자리에 끼워 보고, 시간 안일 때만 넣음
+    2. 순서: 넣은 곳을 전부 순열로 따져 걷기 합이 가장 짧은 순서. 출발 곳은 맨 앞, 원을 도는 두 방향 중 출발에서 첫 곳이 가까운 쪽
+    3. 체류: 남는 시간을 1분씩, 상한 대비 덜 찬 곳부터"""
+    cand = {c['id']: c for c in m['candidates']}
+    limit = minutes * SLACK
+    stops = []
+    for sid in dict.fromkeys(picks):  # 중복 제거, 순서 유지
+        if len(stops) >= MAX_PICKS:
+            break
+        s = {'id': sid, 'stayMin': STAY_MIN.get(cand[sid]['kind'], 1), 'why': ''}
+        best = min((stops[:i] + [s] + stops[i:] for i in range(len(stops) + 1)), key=lambda x: total(m, x, start))
+        if total(m, best, start) <= limit:
+            stops = best
+    if stops:
+        home = [s for s in stops if s['id'] == start]  # 출발 곳은 걷기 0분이라 어디 둬도 합이 같음 → 맨 앞
+        rest = [s for s in stops if s['id'] != start]
+        w = m['walkMin'][start]
+        stops = home + list(min(itertools.permutations(rest), key=lambda x: (round(total(m, home + list(x), start), 6),
+                                                                              w.get(x[0]['id'], 0) if x else 0)))
+    while True:
+        room = [s for s in stops if s['stayMin'] < stay_max(cand[s['id']])]
+        if not room or total(m, stops, start) + 1 > limit:
+            break
+        min(room, key=lambda s: s['stayMin'] / stay_max(cand[s['id']]))['stayMin'] += 1
+    return stops
 
 
 class Planner:
@@ -119,14 +154,15 @@ class Planner:
         return next((i for i in self.ids if self.name[i] == group), self.m['start'])
 
     def route(self, request, start=None):
-        """1단계: 요청 문장 → {minutes, stops:[{id, stayMin, why}]}. 시간이 없으면 60분. start = 출발·도착 후보 id"""
+        """1·2단계: 요청 문장 → LLM 고르기 {minutes, picks} → build → {minutes, stops:[{id, stayMin, why}]}. 시간이 없으면 60분. start = 출발·도착 후보 id"""
         start = start or self.m['start']
         # 출발은 요청 옆에만 (self.base 는 요청마다 같아서 프롬프트 캐시가 됨)
-        c = llm_json(SYSTEM, self.base + f'출발: {self.name[start]} ({start})\n관람객 요청: {request}\n이 요청에 맞는 코스를 짜라.',
-                     4000, schema=schema(self.ids), effort='medium')
-        print(f'[{request}] {self.name[start]} 출발 {c["minutes"]}분: {len(c["stops"])}곳 · 행렬 기준 {total(self.m, c["stops"], start):.0f}분 — '
-              + ' → '.join(self.name[s['id']] for s in c['stops']), flush=True)
-        return c
+        c = llm_json(PICK, self.base + f'출발: {self.name[start]} ({start})\n관람객 요청: {request}\n이 요청에 맞는 곳을 골라라.',
+                     300, schema=schema(self.ids), effort='none')
+        stops = build(self.m, c['picks'], c['minutes'], start)
+        print(f'[{request}] {self.name[start]} 출발 {c["minutes"]}분: 고름 {[self.name[i] for i in c["picks"]]} → '
+              + ' → '.join(f"{self.name[s['id']]} {s['stayMin']}" for s in stops) + f' (행렬 {total(self.m, stops, start):.0f}분)', flush=True)
+        return {'minutes': c['minutes'], 'stops': stops}
 
     def describe(self, request, stops, language, dropped=()):
         """2단계: 고른 곳의 DB 문서를 고정으로 넣고 챗봇 규칙으로 코스 소개 → 카드 링크 붙은 답변"""

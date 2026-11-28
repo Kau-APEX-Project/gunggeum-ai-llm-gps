@@ -53,7 +53,7 @@ assert ask.intent(col, '근정전이 뭐야?')['standalone'] == '근정전이 �
 assert '<history>' not in seen[-1]
 
 got = {}
-ask.retrieve = lambda col, names, q, s: (got.setdefault('q', q), s.update(fixed=[], picked=[]), [])[2]
+ask.retrieve = lambda col, names, q, s, korean=None: (got.setdefault('q', q), s.update(fixed=[], picked=[]), [])[2]
 ask.link = lambda text, *a: text
 ask.glosses = lambda col: None
 r, _ = ask.reply(col, names, 'Who lived there?', h)
@@ -128,4 +128,41 @@ assert sent[1] == ['교태전']  # 한국어는 그대로
 assert ask.NOISE.sub('', 'ประทับของพระมเหสี เครดิตฟรี') == 'ประทับของพระมเหสี'  # 태국어 답변 끝 잡음
 assert ask.NOISE.sub('', 'ชั้นบนกับชั้นล่าง ทดลองใช้ฟรี') == 'ชั้นบนกับชั้นล่าง'
 assert ask.NOISE.sub('', 'ฟรีแลนซ์ เป็นอาคาร') == 'ฟรีแลนซ์ เป็นอาคาร'  # 끝 어절만
+# 시간 줄이기 (리포트_1128): 규칙 의도·길 묻기 짐작·코스 build — LLM 없이
+assert ask.rule_intent('교태전은 언제 지어졌어?', [], names)['kind'] == 'question'
+for q in ('교태전 어떻게 가?', '근정전까지 얼마나 걸려요?', '교태전 지도로 보여줘', 'Show me Gyotaejeon on the map', 'Please guide me to Gyotaejeon',
+          'Whereabouts is Gyotaejeon located?', 'คโยแทจอนบนแผนที่', '교태전 근처 화장실', '교태전 포함해서 30분 코스', '여기가 교태전이야?'):
+    assert ask.rule_intent(q, [], names) is None, q  # 길·편의시설·코스·지금 위치 낱말
+assert ask.rule_intent('처음 왔는데 하루종일 어떻게 돌면 좋아요?', [], names) is None  # DB 이름 없음 → AI
+assert ask.rule_intent('교태전은 언제 지어졌어?', [{'question': 'q', 'answer': 'a'}], names) is None  # 앞 대화 있음 → AI
+GYO_ID = 'place:gyotaejeon'
+assert ask.guess_route(col, names, '교태전 어떻게 가?', []) == GYO_ID
+assert ask.guess_route(col, names, 'คโยแทจอนอยู่ที่ไหน', []) == GYO_ID
+assert ask.guess_route(col, names, '근정전에서 교태전 어떻게 가?', []) is None  # 둘이면 모름
+assert ask.guess_route(col, names, '교태전 근처 화장실 어디야?', []) is None  # 편의시설
+h2 = [{'question': '강녕전은 누가 썼어?', 'answer': '왕'}, {'question': '그럼 왕비는?', 'answer': '[교태전](card:b-164)에서 지냈습니다'}]
+assert ask.guess_route(col, names, '거기 어떻게 가?', h2) == GYO_ID  # 가다류: 최근 턴 답변에서
+assert ask.guess_route(col, names, '그건 어디에 있어?', h2) is None  # 어디류: 앞 대화는 안 봄
+
+# 길 묻기: 짐작한 소개를 의도와 동시에 만들고, 같은 (목적지, 언어)는 보관한 소개를 씀
+made = []
+ask.answer_in = lambda col, docs, q, lang, metas: (made.append(q), ('소개', 'ctx'))[1]
+ask.add_fixed = lambda col, where, fixed: fixed.update({'d': 'doc'})
+ask.llm = lambda system, user, max_tokens, schema=None, effort=None: json.dumps(
+    {'kind': 'route', 'to': GYO_ID, 'amenity': None, 'standalone': '교태전 어떻게 가?'}) if schema else '답변'
+ask.ROUTE_CACHE.clear()
+r1, _ = ask.reply(col, names, '교태전 어떻게 가?')
+r2, _ = ask.reply(col, names, '교태전 가는 길 알려줘')
+assert r1 == r2 and r1['action'] == {'type': 'route', 'to': GYO_ID} and len(made) == 1
+
+# 코스 build: 실제 후보·걷기 행렬로 모든 출발 × 여러 시간에서 시간 안·중복 없음·0분 없음·출발 맨 앞
+m = course.materials()
+ids = [c['id'] for c in m['candidates']]
+for start in ids:
+    for minutes in (10, 30, 60, 120):
+        picks = [start] + ids[::-1][:10]
+        b = course.build(m, picks, minutes, start)
+        assert course.total(m, b, start) <= minutes * course.SLACK and course.fit(m, b, minutes, start)[1] == []
+        assert len({x['id'] for x in b}) == len(b) and all(x['stayMin'] > 0 for x in b)
+        assert not any(x['id'] == start for x in b) or b[0]['id'] == start
 print('ok')
