@@ -30,7 +30,7 @@
 | 인증 | 없음. 비용 보호는 Nginx IP 별 속도 제한 (예: `/api/ask`·`/api/course` 분당 10회) |
 | CORS | 같은 도메인이라 운영엔 불필요. 개발 서버는 `*` |
 | 길이 제한 | `question`·`request` 300자 (넘으면 잘라서 씀 — `course.py` 와 같음) |
-| 소요 시간 | `/api/ask` 3~10초 (질문이 코스 요청이면 `/api/course` 와 같음), `/api/course` 15~40초 (측정 평균 15초·최대 38초) → 앱은 로딩 표시. 서버 타임아웃 60초 |
+| 소요 시간 | `/api/ask` 2~9초 (길 묻기 약 2~4초, 질문이 코스 요청이면 `/api/course` 와 같음), `/api/course` 6~15초 (측정 중앙값 7초·최대 14초, 리포트_1128) → 앱은 로딩 표시. 서버 타임아웃 60초 |
 | 언어 | 답변 언어는 서버가 질문을 보고 정함 (아래 `language`). 앱이 따로 보내지 않음 |
 
 ### `language` 값
@@ -258,7 +258,7 @@ judge.saved()                            // { visited: [poiId], lastAudio: {poiI
   화면: nearestAmenities 3곳 핀 + 1등까지 선
 
 [코스] "왕비 이야기 위주로 40분"
-  → POST /api/course {request, nearest: judge.where(Infinity)}   (10~20초, 로딩) — 질문 칸 코스 요청이면 /api/ask 의 action.course
+  → POST /api/course {request, nearest: judge.where(Infinity)}   (6~15초, 로딩) — 질문 칸 코스 요청이면 /api/ask 의 action.course
   ← answer + course.stops
   화면: 말풍선 answer · 지도에 stops 핀·순서 번호 · [안내하기] 버튼 (아직 길은 안 그림)
   [안내하기]

@@ -2,6 +2,11 @@
 질문당 LLM 호출: 의도(길·편의시설·코스·질문 + 후속 질문 다시 쓰기) → [질문] 번역(영어·태국어만) → 문서 고르기 → 답변 = 최대 4번,
 [길 묻기] 의도 → 답변(목적지 문서 고정) = 2번, [편의시설] 의도 1번, [코스] 의도 → course.Planner 2번 = 3번. 답변 언어: 한국어·English·ภาษาไทย(태국어).
 LLM 없이 코드로: 지금 위치 질문에 here 이름 붙이기(prepare), 카드 링크는 이름·DB 풀이·검수 별칭 매칭(cards.link).
+시간 줄이기 (reply, 리포트_1123–1128. LLM 호출은 차례로 하나당 약 1.7초라 호출을 빼거나 겹침. 지시문·모델·RAG·API 는 그대로):
+  - 규칙 의도(rule_intent): 앞 대화 없는 확실한 일반 질문은 의도 호출 없이 question
+  - 의도 판단과 동시에 미리 시작(SPEC): 길 묻기 소개(목적지를 코드로 짐작, guess_route) · 코스(코스 낱말) · 외국어 번역.
+    의도 결과와 맞으면 쓰고, 아니면 버리고 지금처럼 (답은 의도 판단이 정한 그대로, 틀리면 버린 호출 비용만 듦)
+  - 길 묻기 소개 보관(ROUTE_CACHE): 입력이 (목적지, 언어)로만 정해져 프로세스 메모리에 들고 있음 (DB 문서를 고치면 다시 켤 것)
 
 사용: python deploy/server/ask.py                  대화 모드 (빈 줄 / exit 로 종료)
       python deploy/server/ask.py "강녕전이 뭐야?"   한 번만 묻기  [--debug: 검색된 청크 표시]
@@ -14,6 +19,7 @@ import re
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 from korean_romanizer.romanizer import Romanizer
 from openai import OpenAI
@@ -26,7 +32,7 @@ THAI = re.compile('[฀-๿]')  # 태국 문자
 
 SHOW_STAGES = True # True면 질문마다 0~3단계에서 뽑은 문서를 터미널에 바로 보여줌
 
-# timeout: 가장 긴 호출(코스 경로, effort medium)이 10~20초. 없으면 기본 600초라 Nginx 504 뒤에도 LLM 을 계속 부름
+# timeout: 가장 긴 호출(코스 소개)이 3~8초. 없으면 기본 600초라 Nginx 504 뒤에도 LLM 을 계속 부름
 luna = OpenAI(api_key=os.environ['OPENAI_API_KEY'], timeout=30, max_retries=2)  # deploy/.env (config.py가 로드)
 usage = Counter()  # 호출별 토큰 합계 (eval이 비용 계산에 씀)
 
@@ -240,13 +246,13 @@ def add_fixed(col, where, fixed):
     return got
 
 
-def retrieve(col, names, question, stages=None):
+def retrieve(col, names, question, stages=None, korean=None):
     """고정: 질문에 나온 전각의 해설 문단 전부, 질문에 나온 용어, 그 전각의 용어(영문 표기용).
     후보: 용어를 언급한 전각 문단 용어당 5개, 벡터 검색 25개, 키워드 검색 25개 → LLM이 최대 8개 고름.
-    stages에 dict를 넘기면 단계별 문서 id를 채움 (eval_retrieval.py가 씀)"""
+    stages에 dict를 넘기면 단계별 문서 id를 채움 (eval_retrieval.py가 씀). korean = 미리 해 둔 to_korean(question) 결과 (reply 가 넘김)"""
     fixed, cand = {}, {}
     s = stages if stages is not None else {}
-    search = question if re.search('[가-힣]', question) else to_korean(question)  # 문서가 한국어라 영어 질문은 벡터 검색이 약함
+    search = question if re.search('[가-힣]', question) else korean or to_korean(question)  # 문서가 한국어라 영어 질문은 벡터 검색이 약함
     show(f'[0] 검색어: {search}' + ('' if search == question else ' (외국어 질문 번역)'))
     # 태국어 질문은 사용자가 쓴 음역이 명칭과 다를 수 있어 번역문에서도 이름을 찾음
     s['term'], s['names'] = [], named(names, question + ' ' + search if THAI.search(question) else question)
@@ -450,17 +456,111 @@ def answer_in(col, docs, question, language, metas):
     return link(text, metas, language, glosses(col), context), context
 
 
+# ---- 시간 줄이기 (리포트_1123–1128). 낱말은 넓게: 규칙이 틀리면 답이 바뀌고, 넓으면 AI 호출이 한 번 더 들 뿐.
+# 낱말 목록은 평가 질문 세트(리포트_1117·1125, 1128 새평가 1–3차)로 맞춤. 새 표현이 나오면 더할 것
+
+# 규칙 의도: 앞 대화가 없고, 질문에 DB 이름이 있고, 길·편의시설·코스·지금 위치로 읽힐 낱말이 하나도 없으면 의도 호출 없이 question
+SUSPECT = re.compile(
+    r'어디|어딨|어떻게 가|위치|가는|가려|가야|가자|가고|갈래|갈까|길|데려|안내|근처|가까|'
+    r'걸려|걸리|거리|지도|출구|입구|나가|들어가|찾아|방향|쪽으로|멀|미터|'
+    r'화장실|벤치|앉|쉬|쉴|휴식|식수|음수|마실|마시|목말|'
+    r'코스|투어|둘러|동선|돌아보|산책|\d+\s*분|몇 ?분|시간|추천|구경|보고 싶|가볼|가 볼|볼만|볼 만|만한 곳|'
+    r'여기|이곳|이 곳|지금|현재|'
+    r'\b(where|whereabouts|go|going|get to|way|directions?|direct|route|navigate|take me|bring me|lead|guide|head|find|near|nearest|close|'
+    r'maps?|located|location|far|distance|exit|entrance|how long|'
+    r'restrooms?|toilets?|bathrooms?|washrooms?|benche?s?|sit|seat|rest|water|drink|thirsty|fountain|'
+    r'tour|course|itinerary|walk|walking|plan|minutes?|hours?|recommend|visit|see|spots?|'
+    r'here|this place|where am i)\b|'
+    r'ไหน|ไป|ทาง|นำทาง|ใกล้|แผนที่|ตั้งอยู่|ระยะ|ไกล|พา|กี่นาที|'
+    r'ห้องน้ำ|นั่ง|พัก|น้ำ|ทัวร์|เส้นทาง|เดิน|นาที|ชั่วโมง|แนะนำ|เที่ยว|ดู|ที่นี่|ตรงนี้',
+    re.I)
+# 길 묻기 소개 미리 시작: 가다류는 지금 질문·앞 대화에서, 어디류는 지금 질문에서만 목적지를 짐작 ("그건 어디 있어?" 는 위치·사실 질문이 많음)
+GO = re.compile(r'어떻게 가|가는 길|길 알려|길 좀|데려|가고 싶|가려면|'
+                r"\b(how (do|can) i get|way to|take me|directions?|get there)\b|"
+                r'ไป.*(ยังไง|อย่างไร)|ทางไป|พาไป|อยากไป', re.I)
+WHERE = re.compile(r"어디야|어디 있|어디에 있|어딨|걸려|\b(where is|where's|how (long|many minutes))\b|อยู่ที่ไหน|กี่นาที", re.I)
+AMENITY_WORDS = re.compile(r'화장실|벤치|식수|앉을|\b(restrooms?|toilets?|bathrooms?|benche?s?|water)\b|ห้องน้ำ|ม้านั่ง|น้ำดื่ม', re.I)
+# 코스 미리 시작
+COURSEISH = re.compile(r'코스|투어|둘러|동선|돌아보|산책|\d+\s*분|\btour\b|\bcourse\b|itinerary|\bwalk\b|minutes?\b|ทัวร์|เส้นทาง|นาที', re.I)
+# ponytail: 프로세스 하나에 스레드 풀 하나. 요청이 몰려 미리 시작이 줄 서면 늘릴 것
+SPEC = ThreadPoolExecutor(max_workers=16)
+ROUTE_CACHE = {}  # (목적지 nameId, 답변 언어) → (응답, context). 최대 71곳 × 3언어
+
+
+def rule_intent(question, history, names):
+    """확실한 일반 질문이면 intent 와 같은 모양의 dict (LLM 없음), 아니면 None.
+    질문에 DB 이름이 없으면 넘김: 대상 없는 말("처음 왔는데 하루종일 어떻게 돌면 좋아요?")은 코스·길일 수 있음"""
+    if history or SUSPECT.search(question) or not named(names, question):
+        return None
+    return {'kind': 'question', 'to': None, 'amenity': None, 'standalone': question}
+
+
+def first_place(col, names, text, single=False):
+    """text 에 처음 나온 건물(길 묻기 목적지 후보) nameId. single=True 면 둘 이상일 때 None"""
+    by_name = {m['name']: nid for nid, m in places(col).items()}
+    found = [n for n in named(names, text) if n in by_name]
+    if not found or (single and len(found) > 1):
+        return None
+    t = key(text)
+    pos = {n: min((t.find(k) for k in names[n] if k in t), default=len(t)) for n in found}
+    return by_name[min(found, key=pos.get)]
+
+
+def guess_route(col, names, question, history):
+    """길 묻기 목적지 짐작 (LLM 없음). 맞히면 소개를 의도 판단과 동시에 시작할 수 있음"""
+    go = GO.search(question)
+    if not (go or WHERE.search(question)) or AMENITY_WORDS.search(question):
+        return None
+    if named(names, question):  # 지금 질문에 이름이 있으면 그것만 봄 ("근정전에서 경회루 어떻게 가?" 처럼 둘이면 모름)
+        return first_place(col, names, question, single=True)
+    if not go:
+        return None
+    for h in reversed(history):  # "거기 어떻게 가?": 최근 턴부터 질문 → 답변 순으로 처음 나온 건물
+        for t in (h['question'], plain(h['answer'])):
+            if nid := first_place(col, names, t):
+                return nid
+    return None
+
+
+def route_answer(col, to, language):
+    """길 묻기 답변: 목적지 문서로 짧은 소개 + 카드 링크 (검색·고르기 없이 문서 고정). 입력이 (to, language)로만 정해져 ROUTE_CACHE 에 둠"""
+    if (to, language) not in ROUTE_CACHE:
+        fixed = {}
+        add_fixed(col, {'type': 'building', 'nameId': to}, fixed)
+        name = places(col)[to]['name']
+        # ponytail: "가는 길 + 뭐하는 곳" 섞인 질문도 짧은 소개만. 길게 원하면 일반 질문으로 다시 물으면 됨
+        text, context = answer_in(col, list(fixed.values()), f'{name}을(를) 2~3문장으로 짧게 소개하라: 무엇인지, 가서 무엇을 볼 수 있는지. '
+                                  f'위치·방향·가는 길은 지도가 안내하므로 쓰지 않는다. {language}로 쓴다.', language,  # 지시문이 한국어라 안 적으면 곤녕합 등은 한국어로 답함
+                                  col.get(ids=list(fixed))['metadatas'])
+        ROUTE_CACHE[(to, language)] = ({'answer': text, 'language': language, 'action': {'type': 'route', 'to': to}}, context)
+    return ROUTE_CACHE[(to, language)]
+
+
 def reply(col, names, question, history=(), here=None, planner=None, nearest=None):
     """(POST /api/ask 응답 {answer, language, action}, 넣은 문서 context). 길·편의시설은 어디로인지만 정하고, 실제 길은 폰(route.mjs)이 계산.
     길 묻기 답변 = 목적지 문서로 짧은 소개 + 카드 링크 (검색·고르기 없이 문서 고정).
     history = 이전 턴 [{question, answer}] (폰이 보냄) → 후속 질문을 독립 질문으로 바꿔서 처리. here = 지금 있는 곳 POI id (폰이 보냄)
     planner = course.Planner — 코스 요청이면 /api/course 와 같은 코스를 action 으로 돌려줌 (없으면 일반 질문으로).
-    nearest = 가장 가까운 POI id (폰 judge.where(Infinity)) — 코스 출발에만 씀. here 는 전각 30m 안일 때만 와서 길 위에선 없음 → 광화문 출발이 됨"""
+    nearest = 가장 가까운 POI id (폰 judge.where(Infinity)) — 코스 출발에만 씀. here 는 전각 30m 안일 때만 와서 길 위에선 없음 → 광화문 출발이 됨
+    의도 판단 전에 규칙 의도를 보고, 아니면 길 묻기 소개·코스·번역을 의도 판단과 동시에 시작해 의도 결과와 맞을 때만 씀"""
     history = clean_history(history)
     here, nearest = (x if isinstance(x, str) else None for x in (here, nearest))
     language = answer_language(question)  # 원래 질문 기준 (다시 쓴 질문 말고)
-    it = intent(col, prepare(col, names, question, here), history)
+    asked = prepare(col, names, question, here)
+    it, early = rule_intent(asked, history, names), {}
+    if it:
+        show('[-] 의도 question (규칙)')
+    else:
+        to = guess_route(col, names, asked, history)
+        if to and to != here and (to, language) not in ROUTE_CACHE:
+            early['route'] = (to, SPEC.submit(route_answer, col, to, language))
+        if planner and COURSEISH.search(question):
+            early['course'] = SPEC.submit(planner.make, asked, language, nearest or here)  # 아래 코스 분기와 같은 인자
+        if not re.search('[가-힣]', asked):
+            early['korean'] = SPEC.submit(to_korean, asked)  # retrieve 가 standalone 으로 부르는 번역과 같은 호출
+        it = intent(col, asked, history)
     question = it['standalone']
+    same = question == asked  # 의도가 질문을 다시 쓰지 않았으면 미리 시작한 코스·번역의 입력이 같음
     if it['kind'] == 'route' and it['to'] == here:  # 지금 서 있는 곳으로 길 안내는 뜻이 없음 ("지금 위치 설명해줘"가 route 로 분류될 때) → 설명
         it['kind'] = 'question'
     if it['kind'] == 'amenity' and it['amenity']:
@@ -469,19 +569,14 @@ def reply(col, names, question, history=(), here=None, planner=None, nearest=Non
             language, f'가까운 {ko}을 지도에 표시합니다.' if ko == '화장실' else f'가까운 {ko}를 지도에 표시합니다.')
         return {'answer': text, 'language': language, 'action': {'type': 'amenity', 'category': it['amenity']}}, ''
     if it['kind'] == 'course' and planner:
-        c = planner.make(question, language, nearest or here)
+        c = early['course'].result() if same and 'course' in early else planner.make(question, language, nearest or here)
         return {'answer': c['answer'], 'language': language, 'action': {'type': 'course', 'course': c['course']}}, ''
     if it['kind'] == 'route' and it['to']:
-        fixed = {}
-        add_fixed(col, {'type': 'building', 'nameId': it['to']}, fixed)
-        name = places(col)[it['to']]['name']
-        # ponytail: "가는 길 + 뭐하는 곳" 섞인 질문도 짧은 소개만. 길게 원하면 일반 질문으로 다시 물으면 됨
-        text, context = answer_in(col, list(fixed.values()), f'{name}을(를) 2~3문장으로 짧게 소개하라: 무엇인지, 가서 무엇을 볼 수 있는지. '
-                                  f'위치·방향·가는 길은 지도가 안내하므로 쓰지 않는다. {language}로 쓴다.', language,  # 지시문이 한국어라 안 적으면 곤녕합 등은 한국어로 답함
-                                  col.get(ids=list(fixed))['metadatas'])
-        return {'answer': text, 'language': language, 'action': {'type': 'route', 'to': it['to']}}, context
+        to, f = early.get('route', (None, None))
+        return f.result() if to == it['to'] else route_answer(col, it['to'], language)
     s = {}
-    docs = retrieve(col, names, question, s)  # 검색·고르기는 그대로 (외국어 질문 번역 포함)
+    korean = early['korean'].result() if same and 'korean' in early else None
+    docs = retrieve(col, names, question, s, korean)  # 검색·고르기는 그대로 (외국어 질문 번역 포함)
     text, context = answer_in(col, docs, question, language, col.get(ids=s['fixed'] + s['picked'])['metadatas'])
     return {'answer': text, 'language': language, 'action': None}, context
 
