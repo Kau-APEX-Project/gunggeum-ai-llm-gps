@@ -102,6 +102,19 @@ def fit(m, stops, minutes, start=None):
     return kept, dropped
 
 
+PASS_MIN = 0.5  # ponytail: 행렬(분)로만 "길 위" 판정. 경회지→경회루처럼 붙은 곳도 걸림(해는 없음)
+
+
+def passed(m, start, stops):
+    """(앞 구간 A→B 길 위에 있었는데(A→k→B 가 PASS_MIN 분 안쪽으로 안 늘어남) 그 뒤에야 들르는 곳 수, 곳마다 도착 걷기 분 합)"""
+    w = lambda a, b: 0 if a == b else m['walkMin'][a].get(b, 0)
+    seq = [start, *[s['id'] for s in stops]]
+    walks = [w(a, b) for a, b in zip(seq, seq[1:])]
+    late = sum(any(w(seq[i], k) + w(k, seq[i + 1]) <= w(seq[i], seq[i + 1]) + PASS_MIN for i in range(p - 1))
+               for p, k in enumerate(seq) if p >= 2)
+    return late, round(sum(itertools.accumulate(walks)), 6)  # 그래도 같으면 도착 걷기 분 합이 작은 쪽 = 가는 길에 먼저 들름
+
+
 def stay_max(c):
     return {'gate': GATE_MAX, 'hall': min(15, 6 + len(c.get('members') or []))}.get(c['kind'], NATURE_MAX)
 
@@ -109,7 +122,9 @@ def stay_max(c):
 def build(m, picks, minutes, start):
     """LLM 이 고른 곳(picks, 맞는 것부터) → 코스 stops [{id, stayMin, why}]. 결과는 항상 total ≤ minutes × SLACK, 중복·0분 없음.
     1. 넣기: picks 순서대로 최소 체류로 가장 짧아지는 자리에 끼워 보고, 시간 안일 때만 넣음
-    2. 순서: 넣은 곳을 전부 순열로 따져 걷기 합이 가장 짧은 순서. 출발 곳은 맨 앞, 원을 도는 두 방향 중 출발에서 첫 곳이 가까운 쪽
+    2. 순서: 넣은 곳을 전부 순열로 따져 걷기 합이 가장 짧은 순서. 출발 곳은 맨 앞. 합이 같으면 지나친 곳을 나중에 들르는 수(passed)가
+       적은 쪽(FE 점검: 근정전 지나쳐 올라갔다 마지막에 들름), 그다음 도착 걷기 분 합이 작은 쪽(가는 길에 먼저 들름),
+       그래도 같으면 원을 도는 두 방향 중 출발에서 첫 곳이 가까운 쪽
     3. 체류: 남는 시간을 1분씩, 상한 대비 덜 찬 곳부터"""
     cand = {c['id']: c for c in m['candidates']}
     limit = minutes * SLACK
@@ -125,8 +140,10 @@ def build(m, picks, minutes, start):
         home = [s for s in stops if s['id'] == start]  # 출발 곳은 걷기 0분이라 어디 둬도 합이 같음 → 맨 앞
         rest = [s for s in stops if s['id'] != start]
         w = m['walkMin'][start]
-        stops = home + list(min(itertools.permutations(rest), key=lambda x: (round(total(m, home + list(x), start), 6),
-                                                                              w.get(x[0]['id'], 0) if x else 0)))
+        orders = [(round(total(m, home + list(x), start), 6), home + list(x)) for x in itertools.permutations(rest)]
+        best = min(t for t, _ in orders)
+        stops = min((x for t, x in orders if t == best),  # 걷기 합이 같으면 지나친 곳을 나중에 들르는 수가 적은 순서
+                    key=lambda x: (passed(m, start, x), w.get(x[len(home)]['id'], 0) if len(x) > len(home) else 0))
     while True:
         room = [s for s in stops if s['stayMin'] < stay_max(cand[s['id']])]
         if not room or total(m, stops, start) + 1 > limit:

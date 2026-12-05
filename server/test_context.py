@@ -165,4 +165,12 @@ for start in ids:
         assert course.total(m, b, start) <= minutes * course.SLACK and course.fit(m, b, minutes, start)[1] == []
         assert len({x['id'] for x in b}) == len(b) and all(x['stayMin'] > 0 for x in b)
         assert not any(x['id'] == start for x in b) or b[0]['id'] == start
+
+# 코스 순서: 걷기 합이 같으면 지나가는 길에 들름 (FE 점검 3번: 근정전 지나쳐 갔다 마지막에 돌아옴). picks 순서와 무관하게 같은 결과
+rep = ['place:gwanghwamun-gate', 'place:heungnyemun-gate', 'place:gyeonghoeru-pavilion', 'place:gyotaejeon',
+       'nature:향원지', 'place:hyangwonjeong', 'place:geunjeongjeon-hall']
+want = ['place:gwanghwamun-gate', 'place:heungnyemun-gate', 'place:geunjeongjeon-hall', 'place:gyeonghoeru-pavilion',
+        'place:gyotaejeon', 'nature:향원지', 'place:hyangwonjeong']
+for picks in (rep, rep[::-1], [rep[i] for i in (6, 2, 5, 0, 3, 1, 4)]):
+    assert [x['id'] for x in course.build(m, picks, 60, m['start'])] == want
 print('ok')
