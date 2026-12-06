@@ -96,7 +96,7 @@ SYSTEM = """너는 경복궁 해설사다. 관람객에게 궁궐의 건물과 �
 - 문서에 없는 연도를 계산해서 쓰지 않는다. 문서에 "1553년 소실, 이듬해 복구"만 있으면 "1554년"이라고 쓰지 않고 "이듬해"라고 쓴다. 질문이 '언제'를 물으면 문서에 있는 가장 최근 일을 먼저 답한다.
 - "X에 대해 알려줘", "X가 뭐야?", "What is X?"처럼 대상 하나를 묻는 질문은 넓은 질문이다. 문서에 있는 내용을 빠짐없이 써서 2~4문단으로 답한다.
 - 넓은 질문은 정의 → 창건 → 건축 → 연혁 → 복원 순서로 쓴다. 문서에 없는 단계는 건너뛴다.
-- 일반 문단으로 쓴다. 제목이나 글머리 기호를 쓰지 않는다.
+- 일반 문단으로 쓴다. 제목, 글머리 기호, 번호 목록(1. 2.), 굵게(**)를 쓰지 않는다. 화면이 마크다운을 그리지 않아 기호가 그대로 보인다.
 - 인사, 질문 칭찬, 맺음말, 요약을 넣지 않는다.
 
 6. 이름과 용어
@@ -316,13 +316,25 @@ def answer(col, names, question, stages=None):
 # 태국어 답변 끝에 가끔 붙는 스팸 문구: 'เครดิตฟรี'(무료 크레딧), 'ทดลองใช้ฟรี'(무료 체험). DB·프롬프트엔 없고 모델 출력에서 생김.
 # 'ฟรี'(무료)가 든 마지막 어절 하나를 지움 — DB 문서 585개에 'ฟรี'가 한 번도 없어서 정상 답변이 이 말로 끝날 일이 없음
 NOISE = re.compile(r'\s+\S*ฟรี\S*[\s.]*$')
+# 마크다운 기호: 화면(FE)은 [이름](card:..) 링크만 그리고 나머지는 글자 그대로 보임. 지시문으로 막아도 코스 소개에 1. **이름** 이 나옴 (리포트_1128)
+MD_LINE = re.compile(r'^[ \t]*(#{1,6}[ \t]+|[-*•][ \t]+|\d{1,2}[.)][ \t]+)', re.M)
+
+
+def unmark(text):
+    """굵게·기울임(**, __, *)과 줄 앞 제목·글머리·번호(#, -, 1.)를 지움. 카드 링크 [..](card:..) 는 그대로"""
+    return MD_LINE.sub('', re.sub(r'\*\*|__|(?<![\w*])\*(?=\S)|(?<=\S)\*(?![\w*])', '', text))
+
+
+assert unmark('1. **[경회루](card:b-173)**: 연못 위 누각\n- *향원정*\n## 끝') == '[경회루](card:b-173): 연못 위 누각\n향원정\n끝'
+assert unmark('No. **[Jeongjeon](card:t-1)** is 2*3') == 'No. [Jeongjeon](card:t-1) is 2*3'
+assert unmark('1592년에 불탔다. 1.5배') == '1592년에 불탔다. 1.5배'
 
 
 def answer_docs(docs, question, language):
     """정해진 문서로만 답변 (검색 없음) → (답변, context). 일반 질문·길 묻기·코스 설명이 같은 규칙(SYSTEM)을 씀"""
     context = '\n\n'.join(docs)
     text = llm(SYSTEM.format(context=context, language=language), question, 2048)
-    return NOISE.sub('', drop_bad_parens(text, context, language)), context
+    return NOISE.sub('', drop_bad_parens(unmark(text), context, language)), context
 
 
 INTENT = """경복궁 관람객의 말을 분류하라.
