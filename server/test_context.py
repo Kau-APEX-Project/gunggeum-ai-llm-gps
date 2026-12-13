@@ -173,4 +173,9 @@ want = ['place:gwanghwamun-gate', 'place:heungnyemun-gate', 'place:geunjeongjeon
         'place:gyotaejeon', 'nature:향원지', 'place:hyangwonjeong']
 for picks in (rep, rep[::-1], [rep[i] for i in (6, 2, 5, 0, 3, 1, 4)]):
     assert [x['id'] for x in course.build(m, picks, 60, m['start'])] == want
+
+# 걷기 합이 거의 같아도(사정전 먼저 12.9분 vs 근정전 먼저 13.0분) 근정전을 지나치지 않음 (FE #12 재점검, Ask 30분 코스)
+near = ['place:gwanghwamun-gate', 'place:heungnyemun-gate', 'place:seojeongjeon', 'place:geunjeongjeon-hall']
+for picks in (near, near[::-1]):
+    assert [x['id'] for x in course.build(m, picks, 30, m['start'])] == [near[i] for i in (0, 1, 3, 2)]
 print('ok')

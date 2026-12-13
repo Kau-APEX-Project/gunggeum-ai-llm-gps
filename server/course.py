@@ -103,6 +103,7 @@ def fit(m, stops, minutes, start=None):
 
 
 PASS_MIN = 0.5  # ponytail: 행렬(분)로만 "길 위" 판정. 경회지→경회루처럼 붙은 곳도 걸림(해는 없음)
+NEAR_MIN = 1.0  # 걷기 합이 가장 짧은 순서보다 이만큼 안쪽이면 지나친 곳이 적은 순서를 고름 (근정전 지나쳐 사정전 먼저: 12.9 vs 13.0분)
 
 
 def passed(m, start, stops):
@@ -122,8 +123,9 @@ def stay_max(c):
 def build(m, picks, minutes, start):
     """LLM 이 고른 곳(picks, 맞는 것부터) → 코스 stops [{id, stayMin, why}]. 결과는 항상 total ≤ minutes × SLACK, 중복·0분 없음.
     1. 넣기: picks 순서대로 최소 체류로 가장 짧아지는 자리에 끼워 보고, 시간 안일 때만 넣음
-    2. 순서: 넣은 곳을 전부 순열로 따져 걷기 합이 가장 짧은 순서. 출발 곳은 맨 앞. 합이 같으면 지나친 곳을 나중에 들르는 수(passed)가
-       적은 쪽(FE 점검: 근정전 지나쳐 올라갔다 마지막에 들름), 그다음 도착 걷기 분 합이 작은 쪽(가는 길에 먼저 들름),
+    2. 순서: 넣은 곳을 전부 순열로 따져 걷기 합이 가장 짧은 순서. 출발 곳은 맨 앞. 합이 가장 짧은 것보다 NEAR_MIN 분 안쪽
+       (시간 안인 것만)이면 지나친 곳을 나중에 들르는 수(passed)가 적은 쪽(FE 점검: 근정전 지나쳐 올라갔다 마지막에 들름),
+       그다음 걷기 합이 짧은 쪽, 도착 걷기 분 합이 작은 쪽(가는 길에 먼저 들름),
        그래도 같으면 원을 도는 두 방향 중 출발에서 첫 곳이 가까운 쪽
     3. 체류: 남는 시간을 1분씩, 상한 대비 덜 찬 곳부터"""
     cand = {c['id']: c for c in m['candidates']}
@@ -142,8 +144,12 @@ def build(m, picks, minutes, start):
         w = m['walkMin'][start]
         orders = [(round(total(m, home + list(x), start), 6), home + list(x)) for x in itertools.permutations(rest)]
         best = min(t for t, _ in orders)
-        stops = min((x for t, x in orders if t == best),  # 걷기 합이 같으면 지나친 곳을 나중에 들르는 수가 적은 순서
-                    key=lambda x: (passed(m, start, x), w.get(x[len(home)]['id'], 0) if len(x) > len(home) else 0))
+        near = [(t, x) for t, x in orders if t == best or (t <= best + NEAR_MIN and t <= limit)]  # 늘어도 시간 안 (폰이 빼지 않게)
+
+        def rank(tx):  # 지나친 곳 수 → 걷기 합 → 도착 걷기 분 합 → 출발에서 첫 곳
+            late, arrive = passed(m, start, tx[1])
+            return late, tx[0], arrive, w.get(tx[1][len(home)]['id'], 0) if len(tx[1]) > len(home) else 0
+        stops = min(near, key=rank)[1]
     while True:
         room = [s for s in stops if s['stayMin'] < stay_max(cand[s['id']])]
         if not room or total(m, stops, start) + 1 > limit:
